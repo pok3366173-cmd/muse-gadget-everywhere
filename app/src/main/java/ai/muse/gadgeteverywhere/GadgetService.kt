@@ -143,7 +143,15 @@ class GadgetService : Service() {
             val service = instance.get() ?: return -1
             return if (Build.VERSION.SDK_INT >= 29) service.foregroundServiceType else 0
         }
+        private val playingSources = java.util.concurrent.CopyOnWriteArraySet<String>()
+
+        /** Sound is on its way out (media or speech), for whichever screen wants to know; the standby screen reads it. */
+        @Volatile var playbackOn = false
+            private set
+
         fun playbackActive(active: Boolean, source: String = "media") {
+            if (active) playingSources.add(source) else playingSources.remove(source)
+            playbackOn = playingSources.isNotEmpty()
             Handler(Looper.getMainLooper()).post {
                 instance.get()?.let {
                     if (active) it.playing.add(source) else it.playing.remove(source)

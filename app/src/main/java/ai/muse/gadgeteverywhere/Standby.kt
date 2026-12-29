@@ -1,9 +1,10 @@
 package ai.muse.gadgeteverywhere
 
-import android.animation.AnimatorSet
-import android.animation.ObjectAnimator
 import android.app.Activity
 import android.content.Context
+import android.graphics.SurfaceTexture
+import android.graphics.drawable.GradientDrawable
+import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -14,18 +15,19 @@ import android.text.format.DateUtils
 import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextClock
 import android.widget.TextView
 import ai.muse.gadgeteverywhere.Ui.dp
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
-import kotlin.random.Random
 
 /** Muse's latest card, for the standby screen. Only in memory: it may be private, and after a restart it is old news. Main thread. */
 object LastCard {
@@ -52,24 +54,54 @@ object LastCard {
     }
 }
 
-/** A full-screen big-head portrait on black, breathing slowly and blinking now and then, with the clock, date, next alarm, connection and Muse's latest card in a small column at the bottom. It wanders a little every minute, so that nothing burns into the display. */
+/**
+ * The standby screen: the clock and date large at the top, Muse's avatar clips playing in the middle on
+ * black, and the alarm, microphone, card and connection lines at the bottom. The clips take turns, about
+ * ten seconds each, and follow what she is doing where the app tells it: recording a wake note (or
+ * listening in a call) shows the listening clip, thinking in a call the typing one, and her speaking —
+ * in a call, or a reply on its way out — the happy one. In the standby screen (not the screen saver) a
+ * tap on her answers with the happy clip and a speech bubble for a few seconds. Everything wanders a
+ * little every minute, so that nothing burns into the display.
+ */
 class StandbyView(context: Context) : FrameLayout(context) {
-    private val portrait = ImageView(context).apply {
-        setImageResource(R.drawable.yueling_head_open)
-        scaleType = ImageView.ScaleType.CENTER_CROP
+    /** Set by [StandbyActivity]: a tap there is a touch she answers. In the screen saver a touch wakes the system instead, so it stays off. */
+    var interactive = false
+
+    private val video = TextureView(context).apply { isOpaque = true; contentDescription = null }
+    private var player: MediaPlayer? = null
+    private var surface: Surface? = null
+    private var playToken = 0
+    private var failedInRow = 0
+    private var wantedClip = IDLE
+    private var currentClip = -1
+    private var rotation = IDLE
+    private var pokeUntil = 0L
+    private var pokeCount = 0
+    private var videoSide = 0
+    private var videoLeft = 0
+    private var videoTop = 0
+
+    private val bubble = TextView(context).apply {
+        textSize = 16f
+        setTextColor(android.graphics.Color.rgb(34, 34, 34))
+        setPadding(context.dp(16), context.dp(10), context.dp(16), context.dp(10))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = context.dp(18).toFloat()
+            setColor(android.graphics.Color.WHITE)
+        }
+        visibility = View.GONE
         contentDescription = null
     }
-    private var breathe: AnimatorSet? = null
-    private val blinkOpen = Runnable { portrait.setImageResource(R.drawable.yueling_head_open) }
-    private val blinkShut = object : Runnable {
-        override fun run() {
-            portrait.setImageResource(R.drawable.yueling_head_closed)
-            postDelayed(blinkOpen, BLINK_SHUT_MS)
-            postDelayed(this, BLINK_EVERY_MS + Random.nextLong(BLINK_SPREAD_MS))
-        }
-    }
-    private val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+    private val topColumn = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val clock = TextClock(context).apply { tag = "standby_clock"; setTextColor(context.getColor(R.color.ink)); includeFontPadding = false }
+    private val date = TextClock(context).apply {
+        val pattern = DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEEEMMMMd")
+        format12Hour = pattern; format24Hour = pattern
+        textSize = 15f; setTextColor(context.getColor(R.color.ink_dim)); tag = "standby_date"; includeFontPadding = false
+    }
+    private val bottomColumn = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private fun line(name: String, size: Float, color: Int, lines: Int) = TextView(context).apply {
         tag = name; textSize = size; setTextColor(context.getColor(color)); maxLines = lines; ellipsize = TextUtils.TruncateAt.END; setPadding(0, context.dp(4), 0, 0)
     }
@@ -82,68 +114,183 @@ class StandbyView(context: Context) : FrameLayout(context) {
     private val observer: () -> Unit = { refresh() }
     private val clockPaint = android.text.TextPaint()
     private val tick = object : Runnable { override fun run() { refresh(); postDelayed(this, 5000) } }
+    private val rotate = object : Runnable {
+        override fun run() { rotation = (rotation + 1) % CLIPS.size; evaluate(); postDelayed(this, ROTATE_MS) }
+    }
+    private val pokeEnd = Runnable { bubble.visibility = View.GONE; evaluate() }
+
+    private val surfaceListener = object : TextureView.SurfaceTextureListener {
+        override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+            surface = Surface(texture)
+            ensurePlayer()
+            playClip(wantedClip, force = true)
+        }
+        override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
+        override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+            releasePlayer()
+            surface?.release(); surface = null
+            return true
+        }
+        override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+    }
 
     init {
         setBackgroundColor(android.graphics.Color.BLACK)
-        val date = TextClock(context).apply {
-            val pattern = DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEEEMMMMd")
-            format12Hour = pattern; format24Hour = pattern
-            textSize = 15f; setTextColor(context.getColor(R.color.ink_dim))
-        }
-        for (view in listOf(clock, date, alarm, microphone, title, body, connection)) column.addView(view)
+        topColumn.addView(clock); topColumn.addView(date)
+        for (view in listOf(alarm, microphone, title, body, connection)) bottomColumn.addView(view)
         title.setPadding(0, context.dp(20), 0, 0)
-        addView(portrait, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(column, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        video.surfaceTextureListener = surfaceListener
+        addView(video, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(topColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(bottomColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(bubble, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
     }
 
-    /** A slow breath: a slight swell and a small rise, back and forth in about 4.6 seconds. Native animators only; no rotation, no sway. */
-    private fun startBreathing() {
-        if (breathe != null) return
-        fun breath(animator: ObjectAnimator) = animator.apply {
-            repeatCount = ObjectAnimator.INFINITE
-            repeatMode = ObjectAnimator.REVERSE
+    // ---- The clips ----
+
+    private fun ensurePlayer() {
+        if (player == null) player = MediaPlayer()
+    }
+
+    private fun releasePlayer() {
+        playToken++
+        try { player?.stop() } catch (_: Exception) { }
+        player?.release(); player = null
+        currentClip = -1
+    }
+
+    /** Plays [index] on the video layer, looping until the next one takes over. Without a surface yet it only remembers the wish. */
+    private fun playClip(index: Int, force: Boolean = false) {
+        wantedClip = index
+        if (!force && index == currentClip) return
+        val mp = player ?: return
+        val surf = surface ?: return
+        val token = ++playToken
+        try {
+            mp.reset()
+            openInto(mp, CLIPS[index])
+            mp.setSurface(surf)
+            mp.isLooping = true
+            mp.setOnPreparedListener { if (token == playToken) { failedInRow = 0; it.start() } }
+            mp.setOnErrorListener { _, _, _ -> if (token == playToken) clipFailed(); true }
+            mp.prepareAsync()
+            currentClip = index
+        } catch (_: Exception) {
+            clipFailed()
         }
-        val swellX = breath(ObjectAnimator.ofFloat(portrait, View.SCALE_X, 1f, 1.02f))
-        val swellY = breath(ObjectAnimator.ofFloat(portrait, View.SCALE_Y, 1f, 1.02f))
-        val rise = breath(ObjectAnimator.ofFloat(portrait, View.TRANSLATION_Y, 0f, -12f))
-        breathe = AnimatorSet().apply {
-            playTogether(swellX, swellY, rise)
-            duration = 2300
-            interpolator = AccelerateDecelerateInterpolator()
-            start()
+    }
+
+    /** One broken clip must not black the screen: try the next, and give up only when every one failed. */
+    private fun clipFailed() {
+        failedInRow++
+        if (failedInRow < CLIPS.size) playClip((wantedClip + 1) % CLIPS.size, force = true)
+    }
+
+    private fun openInto(mp: MediaPlayer, asset: String) {
+        try {
+            context.assets.openFd(asset).use { fd -> mp.setDataSource(fd.fileDescriptor, fd.startOffset, fd.length) }
+        } catch (_: Exception) {
+            // An asset stored compressed has no file descriptor; a plain copy in the cache plays the same.
+            val out = File(context.cacheDir, asset.replace('/', '_'))
+            if (!out.exists() || out.length() == 0L) context.assets.open(asset).use { input -> FileOutputStream(out).use { input.copyTo(it) } }
+            mp.setDataSource(out.absolutePath)
         }
     }
 
-    /** A blink every three to five seconds, the interval a little irregular: the closed-eyes frame of the same drawing for a moment, then open again. The two frames share one composition, so the swap needs no offset or scaling. */
-    private fun startBlinking() {
-        removeCallbacks(blinkShut)
-        postDelayed(blinkShut, BLINK_EVERY_MS + Random.nextLong(BLINK_SPREAD_MS))
+    /**
+     * Which clip belongs to this moment. A tap counts first, then a call or a wake note as [CallSession]
+     * tells it — a note is recorded with the session at "connecting" the whole time, a call walks through
+     * listening, thinking and speaking — then a reply on its way out, and otherwise the rotation.
+     */
+    private fun evaluate() {
+        val live = CallSession.isLive()
+        val target = when {
+            SystemClock.elapsedRealtime() < pokeUntil -> HAPPY
+            live && CallSession.state == "speaking" -> HAPPY
+            live && CallSession.state == "thinking" -> TYPING
+            live && (CallSession.state == "listening" || CallSession.state == "connecting") -> BUBBLE
+            GadgetService.playbackOn -> HAPPY
+            else -> rotation
+        }
+        playClip(target)
     }
 
-    /** At most three quarters of the width, so that it has somewhere to go, and as many lines of the card as the height allows. */
+    /** A tap on her: the happy clip and a bubble with a line of hers, for a few seconds, then back to what was. */
+    private fun poke() {
+        pokeUntil = SystemClock.elapsedRealtime() + POKE_MS
+        bubble.text = PHRASES[pokeCount % PHRASES.size]; pokeCount++
+        positionBubble()
+        bubble.visibility = View.VISIBLE
+        removeCallbacks(pokeEnd); postDelayed(pokeEnd, POKE_MS)
+        evaluate()
+    }
+
+    private fun positionBubble() {
+        if (width == 0 || videoSide == 0) return
+        bubble.measure(MeasureSpec.makeMeasureSpec(width * 3 / 4, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        val bw = bubble.measuredWidth; val bh = bubble.measuredHeight
+        val cx = videoLeft + videoSide / 2
+        var by = videoTop - bh - context.dp(8)
+        if (by < topColumn.bottom + context.dp(4)) by = videoTop + context.dp(8)   // no room above her: inside the top of the picture
+        bubble.layout(cx - bw / 2, by, cx + bw / 2, by + bh)
+        bubble.translationX = video.translationX; bubble.translationY = video.translationY
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!interactive) return false
+        if (event.actionMasked == MotionEvent.ACTION_UP && event.eventTime - event.downTime < LONG_PRESS_MS) poke()
+        return true
+    }
+
+    // ---- Layout: clock at the top, the picture in the middle, the lines at the bottom ----
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec); val h = MeasureSpec.getSize(heightMeasureSpec)
-        portrait.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
+        val edge = context.dp(EDGE_DP)
         // The time stays on one line, smaller where it would not fit: in Chinese 上午 comes before it.
         clockPaint.set(clock.paint); clockPaint.textSize = minOf(w, h) * 0.11f
         val wide = clockPaint.measureText(clock.text.toString()); val room = w * 3 / 4f
         val side = if (wide > room) clockPaint.textSize * room / wide * 0.98f else clockPaint.textSize
         if (clock.textSize != side) clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, side)
+        topColumn.measure(MeasureSpec.makeMeasureSpec(w - 2 * edge, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        // As many lines of the card as the height allows, with a real picture left between the two columns.
         for (lines in 4 downTo 1) {
             if (body.maxLines != lines) body.maxLines = lines
-            column.measure(MeasureSpec.makeMeasureSpec(w * 3 / 4, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-            if (column.measuredHeight <= h - 2 * context.dp(EDGE_DP)) break
+            bottomColumn.measure(MeasureSpec.makeMeasureSpec(w * 3 / 4, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            if (h - topColumn.measuredHeight - bottomColumn.measuredHeight - 3 * edge >= context.dp(160)) break
         }
+        videoSide = minOf(w - 2 * edge, h - topColumn.measuredHeight - bottomColumn.measuredHeight - 3 * edge).coerceAtLeast(0)
+        video.measure(MeasureSpec.makeMeasureSpec(videoSide, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(videoSide, MeasureSpec.EXACTLY))
         setMeasuredDimension(w, h)
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        val edge = context.dp(EDGE_DP)
+        topColumn.layout(0, edge, topColumn.measuredWidth, edge + topColumn.measuredHeight)
+        val midTop = edge + topColumn.measuredHeight + context.dp(8)
+        val midBottom = height - edge - bottomColumn.measuredHeight - context.dp(8)
+        videoLeft = (width - videoSide) / 2
+        videoTop = midTop + maxOf(0, (midBottom - midTop - videoSide) / 2)
+        video.layout(videoLeft, videoTop, videoLeft + videoSide, videoTop + videoSide)
+        bottomColumn.layout(0, height - edge - bottomColumn.measuredHeight, bottomColumn.measuredWidth, height - edge)
+        if (bubble.visibility == View.VISIBLE) positionBubble()
         place()
     }
 
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run(); startBreathing(); startBlinking() }
-    override fun onDetachedFromWindow() { removeCallbacks(tick); removeCallbacks(blinkShut); removeCallbacks(blinkOpen); portrait.setImageResource(R.drawable.yueling_head_open); breathe?.cancel(); breathe = null; WakeWord.unobserve(observer); CallSession.unobserve(observer); super.onDetachedFromWindow() }
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        WakeWord.observe(observer); CallSession.observe(observer)
+        tick.run()
+        removeCallbacks(rotate); postDelayed(rotate, ROTATE_MS)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(tick); removeCallbacks(rotate); removeCallbacks(pokeEnd)
+        releasePlayer()
+        WakeWord.unobserve(observer); CallSession.unobserve(observer)
+        super.onDetachedFromWindow()
+    }
 
     internal fun refresh() {
         fun set(view: TextView, text: String?) {
@@ -163,23 +310,36 @@ class StandbyView(context: Context) : FrameLayout(context) {
         })
         val card = if (locked) null else LastCard.current(context)
         set(title, card?.title); set(body, card?.text)
+        evaluate()
         place()
     }
 
     private fun place(minute: Long = System.currentTimeMillis() / 60_000) {
         val edge = context.dp(EDGE_DP)
-        // The portrait fills the screen now; the column lives in the bottom
-        // band and still wanders a little within it every minute.
-        val bandTop = maxOf(edge, height * 3 / 5)
-        column.translationX = (edge + wander(minute, 7, width - column.width - 2 * edge)).toFloat()
-        column.translationY = (bandTop + wander(minute, 11, height - column.height - edge - bandTop)).toFloat()
+        // Every group wanders a little within its own band every minute, the picture too: its bright
+        // square must not sit on the same pixels all night.
+        topColumn.translationX = (edge + wander(minute, 7, width - topColumn.width - 2 * edge)).toFloat()
+        topColumn.translationY = wander(minute, 13, context.dp(6)).toFloat()
+        val vx = wander(minute, 9, context.dp(12)) - context.dp(6)
+        val vy = wander(minute, 11, context.dp(12)) - context.dp(6)
+        video.translationX = vx.toFloat(); video.translationY = vy.toFloat()
+        bubble.translationX = vx.toFloat(); bubble.translationY = vy.toFloat()
+        bottomColumn.translationX = (edge + wander(minute, 7, width - bottomColumn.width - 2 * edge)).toFloat()
+        bottomColumn.translationY = -wander(minute, 11, context.dp(6)).toFloat()
     }
 
     companion object {
         private const val EDGE_DP = 24
-        private const val BLINK_SHUT_MS = 150L
-        private const val BLINK_EVERY_MS = 3000L
-        private const val BLINK_SPREAD_MS = 2000L
+        private const val ROTATE_MS = 10_000L
+        private const val POKE_MS = 3_000L
+        internal const val LONG_PRESS_MS = 700L
+
+        private const val IDLE = 0
+        private const val TYPING = 1
+        private const val HAPPY = 2
+        private const val BUBBLE = 3
+        private val CLIPS = listOf("avatar/idle.mp4", "avatar/typing.mp4", "avatar/happy.mp4", "avatar/bubble.mp4")
+        private val PHRASES = listOf("我在聽喔！", "隨時為你效勞～", "今天過得好嗎？", "需要我幫忙嗎？")
 
         /** Where it is at [minute] within [room]: to the far end in [steps] minutes, and back. */
         internal fun wander(minute: Long, steps: Int, room: Int): Int {
@@ -189,12 +349,17 @@ class StandbyView(context: Context) : FrameLayout(context) {
     }
 }
 
-/** The standby screen from the home page. Any press ends it. */
+/** The standby screen from the home page. A tap on her answers; a long press, or any key, ends it. */
 class StandbyActivity : Activity() {
+    private var standby: StandbyView? = null
+    private var downAt = 0L
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        setContentView(StandbyView(this))
+        val view = StandbyView(this).apply { interactive = true }
+        standby = view
+        setContentView(view)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -216,13 +381,17 @@ class StandbyActivity : Activity() {
         return true
     }
 
+    /** A tap goes to her (see [StandbyView]); only a long press ends the standby this way. */
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP) finish()
-        return true
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> downAt = event.eventTime
+            MotionEvent.ACTION_UP -> if (event.eventTime - downAt >= StandbyView.LONG_PRESS_MS) { finish(); return true }
+        }
+        return super.dispatchTouchEvent(event)
     }
 }
 
-/** The same as Android's screen saver. */
+/** The same as Android's screen saver. A touch there wakes the system, as it always has. */
 class StandbyDream : DreamService() {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
