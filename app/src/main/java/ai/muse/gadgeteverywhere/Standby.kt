@@ -25,6 +25,7 @@ import android.widget.TextView
 import ai.muse.gadgeteverywhere.Ui.dp
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.random.Random
 
 /** Muse's latest card, for the standby screen. Only in memory: it may be private, and after a restart it is old news. Main thread. */
 object LastCard {
@@ -51,14 +52,22 @@ object LastCard {
     }
 }
 
-/** A full-screen portrait on black, breathing slowly, with the clock, date, next alarm, connection and Muse's latest card in a small column at the bottom. It wanders a little every minute, so that nothing burns into the display. */
+/** A full-screen big-head portrait on black, breathing slowly and blinking now and then, with the clock, date, next alarm, connection and Muse's latest card in a small column at the bottom. It wanders a little every minute, so that nothing burns into the display. */
 class StandbyView(context: Context) : FrameLayout(context) {
     private val portrait = ImageView(context).apply {
-        setImageResource(R.drawable.yueling_standby)
+        setImageResource(R.drawable.yueling_head_open)
         scaleType = ImageView.ScaleType.CENTER_CROP
         contentDescription = null
     }
     private var breathe: AnimatorSet? = null
+    private val blinkOpen = Runnable { portrait.setImageResource(R.drawable.yueling_head_open) }
+    private val blinkShut = object : Runnable {
+        override fun run() {
+            portrait.setImageResource(R.drawable.yueling_head_closed)
+            postDelayed(blinkOpen, BLINK_SHUT_MS)
+            postDelayed(this, BLINK_EVERY_MS + Random.nextLong(BLINK_SPREAD_MS))
+        }
+    }
     private val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val clock = TextClock(context).apply { tag = "standby_clock"; setTextColor(context.getColor(R.color.ink)); includeFontPadding = false }
     private fun line(name: String, size: Float, color: Int, lines: Int) = TextView(context).apply {
@@ -87,15 +96,15 @@ class StandbyView(context: Context) : FrameLayout(context) {
         addView(column, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
     }
 
-    /** A slow breath: a slight swell and a small rise, back and forth in about 4.6 seconds. Native animators only; no rotation, no blinking. */
+    /** A slow breath: a slight swell and a small rise, back and forth in about 4.6 seconds. Native animators only; no rotation, no sway. */
     private fun startBreathing() {
         if (breathe != null) return
         fun breath(animator: ObjectAnimator) = animator.apply {
             repeatCount = ObjectAnimator.INFINITE
             repeatMode = ObjectAnimator.REVERSE
         }
-        val swellX = breath(ObjectAnimator.ofFloat(portrait, View.SCALE_X, 1f, 1.03f))
-        val swellY = breath(ObjectAnimator.ofFloat(portrait, View.SCALE_Y, 1f, 1.03f))
+        val swellX = breath(ObjectAnimator.ofFloat(portrait, View.SCALE_X, 1f, 1.02f))
+        val swellY = breath(ObjectAnimator.ofFloat(portrait, View.SCALE_Y, 1f, 1.02f))
         val rise = breath(ObjectAnimator.ofFloat(portrait, View.TRANSLATION_Y, 0f, -12f))
         breathe = AnimatorSet().apply {
             playTogether(swellX, swellY, rise)
@@ -103,6 +112,12 @@ class StandbyView(context: Context) : FrameLayout(context) {
             interpolator = AccelerateDecelerateInterpolator()
             start()
         }
+    }
+
+    /** A blink every three to five seconds, the interval a little irregular: the closed-eyes frame of the same drawing for a moment, then open again. The two frames share one composition, so the swap needs no offset or scaling. */
+    private fun startBlinking() {
+        removeCallbacks(blinkShut)
+        postDelayed(blinkShut, BLINK_EVERY_MS + Random.nextLong(BLINK_SPREAD_MS))
     }
 
     /** At most three quarters of the width, so that it has somewhere to go, and as many lines of the card as the height allows. */
@@ -127,8 +142,8 @@ class StandbyView(context: Context) : FrameLayout(context) {
         place()
     }
 
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run(); startBreathing() }
-    override fun onDetachedFromWindow() { removeCallbacks(tick); breathe?.cancel(); breathe = null; WakeWord.unobserve(observer); CallSession.unobserve(observer); super.onDetachedFromWindow() }
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run(); startBreathing(); startBlinking() }
+    override fun onDetachedFromWindow() { removeCallbacks(tick); removeCallbacks(blinkShut); removeCallbacks(blinkOpen); portrait.setImageResource(R.drawable.yueling_head_open); breathe?.cancel(); breathe = null; WakeWord.unobserve(observer); CallSession.unobserve(observer); super.onDetachedFromWindow() }
 
     internal fun refresh() {
         fun set(view: TextView, text: String?) {
@@ -162,6 +177,9 @@ class StandbyView(context: Context) : FrameLayout(context) {
 
     companion object {
         private const val EDGE_DP = 24
+        private const val BLINK_SHUT_MS = 150L
+        private const val BLINK_EVERY_MS = 3000L
+        private const val BLINK_SPREAD_MS = 2000L
 
         /** Where it is at [minute] within [room]: to the far end in [steps] minutes, and back. */
         internal fun wander(minute: Long, steps: Int, room: Int): Int {
