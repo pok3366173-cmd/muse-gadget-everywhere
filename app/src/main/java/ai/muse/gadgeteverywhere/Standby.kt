@@ -56,10 +56,11 @@ object LastCard {
 
 /**
  * The standby screen: the clock and date large at the top, Muse's avatar clips playing in the middle on
- * black, and the alarm, microphone, card and connection lines at the bottom. The clips take turns, about
- * ten seconds each, and follow what she is doing where the app tells it: recording a wake note (or
- * listening in a call) shows the listening clip, thinking in a call the typing one, and her speaking —
- * in a call, or a reply on its way out — the happy one. In the standby screen (not the screen saver) a
+ * black, and the alarm, microphone, card and connection lines at the bottom. She simply stands there in
+ * the idle clip, looping; a state clip takes over only while it applies, following what she is doing
+ * where the app tells it: recording a wake note (or listening in a call) shows the listening clip,
+ * thinking in a call the typing one, and her speaking — in a call, or a reply on its way out — the
+ * happy one, and then she settles back on idle. In the standby screen (not the screen saver) a
  * tap on her answers with the happy clip and a speech bubble for a few seconds. Everything wanders a
  * little every minute, so that nothing burns into the display.
  */
@@ -74,7 +75,6 @@ class StandbyView(context: Context) : FrameLayout(context) {
     private var failedInRow = 0
     private var wantedClip = IDLE
     private var currentClip = -1
-    private var rotation = IDLE
     private var pokeUntil = 0L
     private var pokeCount = 0
     private var videoSide = 0
@@ -114,9 +114,6 @@ class StandbyView(context: Context) : FrameLayout(context) {
     private val observer: () -> Unit = { refresh() }
     private val clockPaint = android.text.TextPaint()
     private val tick = object : Runnable { override fun run() { refresh(); postDelayed(this, 5000) } }
-    private val rotate = object : Runnable {
-        override fun run() { rotation = (rotation + 1) % CLIPS.size; evaluate(); postDelayed(this, ROTATE_MS) }
-    }
     private val pokeEnd = Runnable { bubble.visibility = View.GONE; evaluate() }
 
     private val surfaceListener = object : TextureView.SurfaceTextureListener {
@@ -200,7 +197,7 @@ class StandbyView(context: Context) : FrameLayout(context) {
     /**
      * Which clip belongs to this moment. A tap counts first, then a call or a wake note as [CallSession]
      * tells it — a note is recorded with the session at "connecting" the whole time, a call walks through
-     * listening, thinking and speaking — then a reply on its way out, and otherwise the rotation.
+     * listening, thinking and speaking — then a reply on its way out, and otherwise simply idle.
      */
     private fun evaluate() {
         val live = CallSession.isLive()
@@ -210,7 +207,7 @@ class StandbyView(context: Context) : FrameLayout(context) {
             live && CallSession.state == "thinking" -> TYPING
             live && (CallSession.state == "listening" || CallSession.state == "connecting") -> BUBBLE
             GadgetService.playbackOn -> HAPPY
-            else -> rotation
+            else -> IDLE
         }
         playClip(target)
     }
@@ -282,11 +279,10 @@ class StandbyView(context: Context) : FrameLayout(context) {
         super.onAttachedToWindow()
         WakeWord.observe(observer); CallSession.observe(observer)
         tick.run()
-        removeCallbacks(rotate); postDelayed(rotate, ROTATE_MS)
     }
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(tick); removeCallbacks(rotate); removeCallbacks(pokeEnd)
+        removeCallbacks(tick); removeCallbacks(pokeEnd)
         releasePlayer()
         WakeWord.unobserve(observer); CallSession.unobserve(observer)
         super.onDetachedFromWindow()
@@ -330,7 +326,6 @@ class StandbyView(context: Context) : FrameLayout(context) {
 
     companion object {
         private const val EDGE_DP = 24
-        private const val ROTATE_MS = 10_000L
         private const val POKE_MS = 3_000L
         internal const val LONG_PRESS_MS = 700L
 
