@@ -1,5 +1,7 @@
 package ai.muse.gadgeteverywhere
 
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
 import android.app.Activity
 import android.content.Context
 import android.os.Build
@@ -14,7 +16,9 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextClock
 import android.widget.TextView
@@ -47,19 +51,25 @@ object LastCard {
     }
 }
 
-/** Clock, date, next alarm, connection and Muse's latest card on black. It wanders a little every minute, so that nothing burns into the display. */
+/** A full-screen portrait on black, breathing slowly, with the clock, date, next alarm, connection and Muse's latest card in a small column at the bottom. It wanders a little every minute, so that nothing burns into the display. */
 class StandbyView(context: Context) : FrameLayout(context) {
+    private val portrait = ImageView(context).apply {
+        setImageResource(R.drawable.yueling_standby)
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        contentDescription = null
+    }
+    private var breathe: AnimatorSet? = null
     private val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val clock = TextClock(context).apply { tag = "standby_clock"; setTextColor(context.getColor(R.color.ink)); includeFontPadding = false }
     private fun line(name: String, size: Float, color: Int, lines: Int) = TextView(context).apply {
         tag = name; textSize = size; setTextColor(context.getColor(color)); maxLines = lines; ellipsize = TextUtils.TruncateAt.END; setPadding(0, context.dp(4), 0, 0)
     }
-    private val alarm = line("standby_alarm", 18f, R.color.ink_dim, 1)
-    private val connection = line("standby_connection", 14f, R.color.ink_dim, 1)
+    private val alarm = line("standby_alarm", 15f, R.color.ink_dim, 1)
+    private val connection = line("standby_connection", 12f, R.color.ink_dim, 1)
     /** This hides the notification, and a screen saver also the sign that a TV shows while Hey Muse listens, so an open microphone is told here. */
-    private val microphone = line("standby_microphone", 16f, R.color.accent, 1)
-    private val title = line("standby_title", 20f, R.color.ink, 1)
-    private val body = line("standby_text", 18f, R.color.ink, 4)
+    private val microphone = line("standby_microphone", 14f, R.color.accent, 1)
+    private val title = line("standby_title", 17f, R.color.ink, 1)
+    private val body = line("standby_text", 15f, R.color.ink, 4)
     private val observer: () -> Unit = { refresh() }
     private val clockPaint = android.text.TextPaint()
     private val tick = object : Runnable { override fun run() { refresh(); postDelayed(this, 5000) } }
@@ -69,18 +79,38 @@ class StandbyView(context: Context) : FrameLayout(context) {
         val date = TextClock(context).apply {
             val pattern = DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEEEMMMMd")
             format12Hour = pattern; format24Hour = pattern
-            textSize = 20f; setTextColor(context.getColor(R.color.ink_dim))
+            textSize = 15f; setTextColor(context.getColor(R.color.ink_dim))
         }
         for (view in listOf(clock, date, alarm, microphone, title, body, connection)) column.addView(view)
         title.setPadding(0, context.dp(20), 0, 0)
+        addView(portrait, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(column, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+    }
+
+    /** A slow breath: a slight swell and a small rise, back and forth in about 4.6 seconds. Native animators only; no rotation, no blinking. */
+    private fun startBreathing() {
+        if (breathe != null) return
+        val swellX = ObjectAnimator.ofFloat(portrait, View.SCALE_X, 1f, 1.03f)
+        val swellY = ObjectAnimator.ofFloat(portrait, View.SCALE_Y, 1f, 1.03f)
+        val rise = ObjectAnimator.ofFloat(portrait, View.TRANSLATION_Y, 0f, -12f)
+        breathe = AnimatorSet().apply {
+            playTogether(swellX, swellY, rise)
+            duration = 2300
+            interpolator = AccelerateDecelerateInterpolator()
+            for (child in childAnimations) {
+                child.repeatCount = ObjectAnimator.INFINITE
+                child.repeatMode = ObjectAnimator.REVERSE
+            }
+            start()
+        }
     }
 
     /** At most three quarters of the width, so that it has somewhere to go, and as many lines of the card as the height allows. */
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec); val h = MeasureSpec.getSize(heightMeasureSpec)
+        portrait.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
         // The time stays on one line, smaller where it would not fit: in Chinese 上午 comes before it.
-        clockPaint.set(clock.paint); clockPaint.textSize = minOf(w, h) * 0.2f
+        clockPaint.set(clock.paint); clockPaint.textSize = minOf(w, h) * 0.11f
         val wide = clockPaint.measureText(clock.text.toString()); val room = w * 3 / 4f
         val side = if (wide > room) clockPaint.textSize * room / wide * 0.98f else clockPaint.textSize
         if (clock.textSize != side) clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, side)
@@ -97,8 +127,8 @@ class StandbyView(context: Context) : FrameLayout(context) {
         place()
     }
 
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run() }
-    override fun onDetachedFromWindow() { removeCallbacks(tick); WakeWord.unobserve(observer); CallSession.unobserve(observer); super.onDetachedFromWindow() }
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run(); startBreathing() }
+    override fun onDetachedFromWindow() { removeCallbacks(tick); breathe?.cancel(); breathe = null; WakeWord.unobserve(observer); CallSession.unobserve(observer); super.onDetachedFromWindow() }
 
     internal fun refresh() {
         fun set(view: TextView, text: String?) {
@@ -123,8 +153,11 @@ class StandbyView(context: Context) : FrameLayout(context) {
 
     private fun place(minute: Long = System.currentTimeMillis() / 60_000) {
         val edge = context.dp(EDGE_DP)
+        // The portrait fills the screen now; the column lives in the bottom
+        // band and still wanders a little within it every minute.
+        val bandTop = maxOf(edge, height * 3 / 5)
         column.translationX = (edge + wander(minute, 7, width - column.width - 2 * edge)).toFloat()
-        column.translationY = (edge + wander(minute, 11, height - column.height - 2 * edge)).toFloat()
+        column.translationY = (bandTop + wander(minute, 11, height - column.height - edge - bandTop)).toFloat()
     }
 
     companion object {
