@@ -165,7 +165,9 @@ class Rig:
         monkeypatch.setattr(wake, "FAILURE_PAUSE_S", 0.05)
         self.monkeypatch = monkeypatch
 
-    def start(self, options="{}"):
+    def start(self, options='{"note_mode": false}'):
+        # The rig's plain run is the call flow, as upstream's was; note mode (this fork's default
+        # when the option is missing) is exercised by the tests that start with "{}" or say it.
         def go():
             self.out = json.loads(wake.run(self.bridge, self.listener, options))
 
@@ -254,7 +256,7 @@ def test_a_wake_starts_a_call_with_preroll_and_the_speech_guard(rig):
 
 def test_full_duplex_and_sensitivity_options_apply(rig):
     rig.blocking_call()
-    rig.start('{"sensitivity": "high", "full_duplex": true}').wait_for(rig.saw("listening"))
+    rig.start('{"sensitivity": "high", "full_duplex": true, "note_mode": false}').wait_for(rig.saw("listening"))
     assert rig.detectors[0].sensitivity == "high"
     rig.trigger()
     assert rig.world.entered.wait(3)
@@ -327,6 +329,24 @@ def test_note_mode_records_a_note_instead_of_calling(rig, monkeypatch):
         assert (read.getnchannels(), read.getsampwidth(), read.getframerate()) == (1, 2, 24000)
         frames = read.getnframes()
     assert 3 * 960 <= frames <= (3 + 50) * 960   # the loud frames and the quiet that ended it, nothing more
+    assert rig.stop_and_join() == STOPPED
+
+
+def test_a_wake_without_the_note_mode_option_still_records_a_note(rig, monkeypatch):
+    # The option missing must mean note mode in this fork: a caller that predates it (it sends
+    # nothing) gets a note, never a call this account cannot take.
+    sent = []
+    monkeypatch.setattr(chat, "send_voice", lambda wav, wait_s: sent.append(wav) or {"ok": True})
+    rig.start("{}").wait_for(rig.saw("listening"))
+    rig.trigger()
+    rig.bridge.push(SPEECH, SPEECH, SPEECH)
+    for _ in range(5):   # 2 s of quiet in pieces, so the reader keeps up: the note ends
+        rig.bridge.push(*[NOISE] * 10)
+        time.sleep(0.05)
+    rig.wait_for(rig.saw("listening", 2), timeout=8)
+    assert rig.world.calls == [] and rig.bridge.begin_calls == 0
+    assert {"type": "call_ended", "reason": "voice_note"} in rig.listener.events
+    assert len(sent) == 1
     assert rig.stop_and_join() == STOPPED
 
 

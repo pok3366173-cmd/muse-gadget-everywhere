@@ -6,9 +6,10 @@ upstream WakeWordInput over Kotlin's CallAudio (capture only); on a wake the Cal
 CallAudio goes back to listening (``endCall``). ``voice.hang_up`` ends only the call. One WakeWordDetector lives for
 the whole run.
 
-With the ``note_mode`` option a wake runs no call: it records what is said after the wake from the same
-WakeWordInput and sends it to Muse as a voice note (``chat.send_voice``), for an account Muse will not take a
-call from. The events keep the call's shapes, so the screens need no second vocabulary for it.
+In this fork a wake runs no call by default (``note_mode``, on unless a caller turns it off): it records
+what is said after the wake from the same WakeWordInput and sends it to Muse as a voice note
+(``chat.send_voice``), for an account Muse will not take a call from. The events keep the call's shapes,
+so the screens need no second vocabulary for it.
 
 Nothing here logs audio, transcripts, tokens or node ids: logs and errors carry state changes and class names.
 """
@@ -39,7 +40,11 @@ WAKE_SPEECH_TIMEOUT_S = 5.0   # upstream cli.WAKE_SPEECH_TIMEOUT: a wake that he
 SENSITIVITIES = frozenset({"low", "default", "high"})
 CONNECTED_CHECK_S = 2         # per wake; capture keeps queueing inside upstream's 5 s slack
 FAILURE_PAUSE_S = 1.0         # after call_failed, so a failure that repeats at once is not a busy loop
-DEFAULT_OPTIONS = {"sensitivity": "default", "full_duplex": False, "note_mode": False}
+# Note mode is this fork's built-in default, not the caller's to remember: a caller that does not say
+# (a screen from before the option existed, a settings store restored without it) still gets notes,
+# never a call this account cannot take. The way back is explicit and stays: "note_mode": false
+# (WakeWord.kt's wake_note_mode setting) dials again.
+DEFAULT_OPTIONS = {"sensitivity": "default", "full_duplex": False, "note_mode": True}
 NO_CALL_AUDIO = "Couldn't start call audio"
 NOTE_SPEECH_PEAK = 1000        # an int16 peak above this is speech, well above a quiet room's noise
 NOTE_TRAILING_SILENCE_S = 1.5  # speech is over after this much quiet
