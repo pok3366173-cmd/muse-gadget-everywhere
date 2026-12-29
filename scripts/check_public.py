@@ -18,13 +18,20 @@ private_extensions = {'.jks', '.keystore', '.p12', '.pfx', '.key', '.pem', '.sql
 private_names = {'pairing.json', 'android-sdk-report.json', 'community-launch.md',
                  'discord_post.md', 'demo.md', 'render_brand.mjs', 'score_motion.py', 'community_metrics.py'}
 private_prefixes = ('sdk-token', 'muse-sdk-token', 'cookies', 'film-plan', 'motion-study', 'growth-')
+# Fork allowlist, one path only: keystore/debug.keystore is the stock Android
+# debug key (alias androiddebugkey, password "android", the worldwide public
+# debug password). It is public by design and guards no secret; it lives in
+# this repo only so the fork's debug builds share one signature and can
+# install over each other. Every other private file class stays rejected.
+allowed_public_paths = {'keystore/debug.keystore'}
 for file in files:
     lower = str(file).lower()
     name = file.name.lower()
-    if (set(part.lower() for part in file.parts) & private_dirs or lower.startswith('docs/validation/')
+    if (str(file) not in allowed_public_paths
+            and (set(part.lower() for part in file.parts) & private_dirs or lower.startswith('docs/validation/')
             or file.suffix.lower() in private_extensions or name in private_names
             or name.startswith(private_prefixes) or 'storage-state' in name
-            or ((name == '.env' or name.startswith('.env.')) and name != '.env.example')):
+            or ((name == '.env' or name.startswith('.env.')) and name != '.env.example'))):
         errors.append(f'{file}: private file class')
     if (root / file).is_symlink():
         errors.append(f'{file}: symlinks require a separate publication review')

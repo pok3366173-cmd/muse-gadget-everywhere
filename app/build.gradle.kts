@@ -88,6 +88,20 @@ android {
             keyPassword = providers.environmentVariable("MUSE_RELEASE_KEY_PASSWORD").get()
         }
     }
+    // One debug key for every build machine: a CI runner's throwaway
+    // ~/.android/debug.keystore differs from run to run, so no build could
+    // ever install over the previous one. The key kept in the repo is the
+    // stock Android debug key (alias androiddebugkey, password "android" —
+    // public by design, it guards nothing); it only gives debug builds
+    // from every machine one shared signature. Release signing above is
+    // untouched.
+    signingConfigs.getByName("debug") {
+        storeFile = rootProject.file("keystore/debug.keystore")
+        storePassword = "android"
+        keyAlias = "androiddebugkey"
+        keyPassword = "android"
+        storeType = "PKCS12"
+    }
     packaging {
         // Upstream loads libmuse_wakeword.so only from a real file in nativeLibraryDir, so the
         // libraries are extracted at install time. This applies to every native library in the app.
