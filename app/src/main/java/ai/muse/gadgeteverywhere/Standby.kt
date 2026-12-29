@@ -90,17 +90,17 @@ class StandbyView(context: Context) : FrameLayout(context) {
     /** A slow breath: a slight swell and a small rise, back and forth in about 4.6 seconds. Native animators only; no rotation, no blinking. */
     private fun startBreathing() {
         if (breathe != null) return
-        val swellX = ObjectAnimator.ofFloat(portrait, View.SCALE_X, 1f, 1.03f)
-        val swellY = ObjectAnimator.ofFloat(portrait, View.SCALE_Y, 1f, 1.03f)
-        val rise = ObjectAnimator.ofFloat(portrait, View.TRANSLATION_Y, 0f, -12f)
+        fun breath(animator: ObjectAnimator) = animator.apply {
+            repeatCount = ObjectAnimator.INFINITE
+            repeatMode = ObjectAnimator.REVERSE
+        }
+        val swellX = breath(ObjectAnimator.ofFloat(portrait, View.SCALE_X, 1f, 1.03f))
+        val swellY = breath(ObjectAnimator.ofFloat(portrait, View.SCALE_Y, 1f, 1.03f))
+        val rise = breath(ObjectAnimator.ofFloat(portrait, View.TRANSLATION_Y, 0f, -12f))
         breathe = AnimatorSet().apply {
             playTogether(swellX, swellY, rise)
             duration = 2300
             interpolator = AccelerateDecelerateInterpolator()
-            for (child in childAnimations) {
-                child.repeatCount = ObjectAnimator.INFINITE
-                child.repeatMode = ObjectAnimator.REVERSE
-            }
             start()
         }
     }
