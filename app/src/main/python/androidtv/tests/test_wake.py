@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import io
 import json
 import logging
 import sys
 import threading
 import time
 import warnings
+import wave
 from collections import deque
 
 import pytest
@@ -21,11 +23,12 @@ from musegadget import cli, wakeword  # noqa: E402
 from musegadget.voice_audio import WavAudio  # noqa: E402
 from musegadget.wakeword_input import WakeWordBacklogError, WakeWordInput  # noqa: E402
 
-from androidtv import service, voice, wake  # noqa: E402
+from androidtv import chat, service, voice, wake  # noqa: E402
 from test_voice import FakeCall, Listener as PlainListener, slow_lookup, waits, world  # noqa: E402,F401  (the fixtures)
 
 NOISE = bytes(1920)
 WAKE = bytes([7]) * 1920
+SPEECH = bytes([100]) * 1920   # loud in every sample, and not the wake word
 SECRET = "secret words in /data/user/0/x"
 
 
@@ -299,6 +302,46 @@ def test_hang_up_while_only_listening_is_false(rig):
     assert voice.hang_up() is False
     assert rig.thread.is_alive()
     rig.stop_and_join()
+
+
+def test_note_mode_records_a_note_instead_of_calling(rig, monkeypatch):
+    sent = []
+
+    def send_voice(wav, wait_s):
+        sent.append((wav, wait_s))
+        return {"ok": True, "reply": "hi"}
+
+    monkeypatch.setattr(chat, "send_voice", send_voice)
+    rig.start('{"note_mode": true}').wait_for(rig.saw("listening"))
+    rig.trigger()
+    rig.bridge.push(SPEECH, SPEECH, SPEECH)
+    for _ in range(5):   # 2 s of quiet in pieces, so the reader keeps up: the note ends
+        rig.bridge.push(*[NOISE] * 10)
+        time.sleep(0.05)
+    rig.wait_for(rig.saw("listening", 2), timeout=8)
+    assert rig.world.calls == [] and rig.bridge.begin_calls == 0
+    assert {"type": "call_ended", "reason": "voice_note"} in rig.listener.events
+    [(wav, wait_s)] = sent
+    assert wait_s == wake.NOTE_WAIT_S
+    with wave.open(io.BytesIO(wav), "rb") as read:
+        assert (read.getnchannels(), read.getsampwidth(), read.getframerate()) == (1, 2, 24000)
+        frames = read.getnframes()
+    assert 3 * 960 <= frames <= (3 + 50) * 960   # the loud frames and the quiet that ended it, nothing more
+    assert rig.stop_and_join() == STOPPED
+
+
+def test_note_mode_with_no_speech_sends_nothing(rig, monkeypatch):
+    sent = []
+    monkeypatch.setattr(chat, "send_voice", lambda wav, wait_s: sent.append(wav) or {"ok": True})
+    rig.start('{"note_mode": true}').wait_for(rig.saw("listening"))
+    rig.trigger()
+    for _ in range(20):   # 8 s of quiet: past the speech guard, in pieces so the reader keeps up
+        rig.bridge.push(*[NOISE] * 10)
+        time.sleep(0.05)
+    rig.wait_for(rig.saw("listening", 2), timeout=8)
+    assert {"type": "call_ended", "reason": "no_speech"} in rig.listener.events
+    assert sent == [] and rig.world.calls == []
+    assert rig.stop_and_join() == STOPPED
 
 
 def test_hang_up_ends_the_call_but_keeps_listening(rig):

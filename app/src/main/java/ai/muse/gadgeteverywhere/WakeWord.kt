@@ -483,7 +483,10 @@ object WakeWord {
 
     private fun options(): String {
         val fullDuplex = try { AppSettings.read(app).optBoolean("call_full_duplex", false) } catch (_: Exception) { false }
-        return JSONObject().put("sensitivity", sensitivity(app)).put("full_duplex", fullDuplex).toString()
+        // This fork's account cannot take calls, so a wake records a voice note for the chat instead of
+        // dialling one. The setting only exists to turn that back off if the account ever gets calls.
+        val noteMode = try { AppSettings.read(app).optBoolean("wake_note_mode", true) } catch (_: Exception) { true }
+        return JSONObject().put("sensitivity", sensitivity(app)).put("full_duplex", fullDuplex).put("note_mode", noteMode).toString()
     }
 
     private fun failure(name: String) = JSONObject().put("ok", false).put("error", name)
