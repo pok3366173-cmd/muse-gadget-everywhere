@@ -29,6 +29,7 @@ from test_voice import FakeCall, Listener as PlainListener, slow_lookup, waits, 
 NOISE = bytes(1920)
 WAKE = bytes([7]) * 1920
 SPEECH = bytes([100]) * 1920   # loud in every sample, and not the wake word
+MODERATE = (500).to_bytes(2, "little", signed=True) * 960   # a real voice's level: RMS 500, peak only 500
 SECRET = "secret words in /data/user/0/x"
 
 
@@ -317,7 +318,7 @@ def test_note_mode_records_a_note_instead_of_calling(rig, monkeypatch):
     rig.start('{"note_mode": true}').wait_for(rig.saw("listening"))
     rig.trigger()
     rig.bridge.push(SPEECH, SPEECH, SPEECH)
-    for _ in range(5):   # 2 s of quiet in pieces, so the reader keeps up: the note ends
+    for _ in range(7):   # 2.8 s of quiet in pieces, so the reader keeps up: past the trailing silence
         rig.bridge.push(*[NOISE] * 10)
         time.sleep(0.05)
     rig.wait_for(rig.saw("listening", 2), timeout=8)
@@ -328,7 +329,9 @@ def test_note_mode_records_a_note_instead_of_calling(rig, monkeypatch):
     with wave.open(io.BytesIO(wav), "rb") as read:
         assert (read.getnchannels(), read.getsampwidth(), read.getframerate()) == (1, 2, 24000)
         frames = read.getnframes()
-    assert 3 * 960 <= frames <= (3 + 50) * 960   # the loud frames and the quiet that ended it, nothing more
+    # The loud frames, the pre-speech buffer in front of them (the preroll's tail is kept for it,
+    # up to NOTE_PREROLL_FRAMES) and the quiet that ended it, nothing more.
+    assert 3 * 960 <= frames <= (3 + wake.NOTE_PREROLL_FRAMES + 65) * 960
     assert rig.stop_and_join() == STOPPED
 
 
@@ -340,7 +343,7 @@ def test_a_wake_without_the_note_mode_option_still_records_a_note(rig, monkeypat
     rig.start("{}").wait_for(rig.saw("listening"))
     rig.trigger()
     rig.bridge.push(SPEECH, SPEECH, SPEECH)
-    for _ in range(5):   # 2 s of quiet in pieces, so the reader keeps up: the note ends
+    for _ in range(7):   # 2.8 s of quiet in pieces, so the reader keeps up: past the trailing silence
         rig.bridge.push(*[NOISE] * 10)
         time.sleep(0.05)
     rig.wait_for(rig.saw("listening", 2), timeout=8)
@@ -355,12 +358,38 @@ def test_note_mode_with_no_speech_sends_nothing(rig, monkeypatch):
     monkeypatch.setattr(chat, "send_voice", lambda wav, wait_s: sent.append(wav) or {"ok": True})
     rig.start('{"note_mode": true}').wait_for(rig.saw("listening"))
     rig.trigger()
-    for _ in range(20):   # 8 s of quiet: past the speech guard, in pieces so the reader keeps up
+    for _ in range(25):   # 10 s of quiet: past the note's speech wait, in pieces so the reader keeps up
         rig.bridge.push(*[NOISE] * 10)
         time.sleep(0.05)
     rig.wait_for(rig.saw("listening", 2), timeout=8)
     assert {"type": "call_ended", "reason": "no_speech"} in rig.listener.events
     assert sent == [] and rig.world.calls == []
+    assert rig.stop_and_join() == STOPPED
+
+
+def test_note_mode_hears_a_moderate_voice_after_a_pause(rig, monkeypatch):
+    # A real voice, not the rig's deafening SPEECH: MODERATE's peak of 500 never crossed the
+    # note's first peak line, so a whole sentence at that level ended as no_speech on the real
+    # phone — upstream's call counts RMS 500 as speech, and so must the note. The voice also
+    # starts 2 s after the wake: the wait for speech must not run out before it arrives.
+    sent = []
+    monkeypatch.setattr(chat, "send_voice", lambda wav, wait_s: sent.append(wav) or {"ok": True})
+    rig.start('{"note_mode": true}').wait_for(rig.saw("listening"))
+    rig.trigger()
+    for _ in range(5):   # 2 s of quiet after the wake, in pieces so the reader keeps up
+        rig.bridge.push(*[NOISE] * 10)
+        time.sleep(0.05)
+    rig.bridge.push(*[MODERATE] * 5)
+    for _ in range(7):   # 2.8 s of quiet: past the trailing silence, the note ends
+        rig.bridge.push(*[NOISE] * 10)
+        time.sleep(0.05)
+    rig.wait_for(rig.saw("listening", 2), timeout=8)
+    assert {"type": "call_ended", "reason": "voice_note"} in rig.listener.events
+    [wav] = sent
+    with wave.open(io.BytesIO(wav), "rb") as read:
+        frames = read.getnframes()
+    assert frames >= 5 * 960   # the moderate frames themselves are in the note
+    assert rig.world.calls == [] and rig.bridge.begin_calls == 0
     assert rig.stop_and_join() == STOPPED
 
 

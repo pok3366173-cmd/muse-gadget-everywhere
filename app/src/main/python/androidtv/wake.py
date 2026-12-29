@@ -22,6 +22,7 @@ import collections
 import io
 import json
 import logging
+import math
 import sys
 import threading
 import warnings
@@ -46,8 +47,9 @@ FAILURE_PAUSE_S = 1.0         # after call_failed, so a failure that repeats at 
 # (WakeWord.kt's wake_note_mode setting) dials again.
 DEFAULT_OPTIONS = {"sensitivity": "default", "full_duplex": False, "note_mode": True}
 NO_CALL_AUDIO = "Couldn't start call audio"
-NOTE_SPEECH_PEAK = 1000        # an int16 peak above this is speech, well above a quiet room's noise
-NOTE_TRAILING_SILENCE_S = 1.5  # speech is over after this much quiet
+NOTE_SPEECH_RMS = 300          # a frame at this RMS is speech: upstream's own line for this audio (pcm_rms)
+NOTE_SPEECH_TIMEOUT_S = 8.0    # a note waits this long for speech to start; it is not a call racing to connect
+NOTE_TRAILING_SILENCE_S = 2.5  # speech is over after this much quiet
 NOTE_MAX_S = 30.0              # a note's cap: 30 s of 24 kHz PCM16 is 1.44 MB of the 2 MB a note may be
 NOTE_PREROLL_FRAMES = 13       # ~0.5 s from before speech starts is kept, so its first syllable stays whole
 NOTE_SAMPLE_RATE = 24000       # CallAudio's rate (voice.AndroidAudio)
@@ -430,9 +432,16 @@ def _note_outcome(task, hung: bool, stop_event, listener):
 async def _record(wake_input) -> bytes | None:
     """The frames after a wake, from just before speech starts until it trails off.
 
-    None when nobody starts speaking within WAKE_SPEECH_TIMEOUT_S, the guard a wake call has.
-    The input first yields its preroll, the wake word itself: those bytes are skipped, so a pause
-    to gather breath after the words is not mistaken for the end of the note.
+    None when nobody starts speaking within NOTE_SPEECH_TIMEOUT_S. The input first yields its
+    preroll, the wake word itself: those bytes are skipped, so a pause to gather breath after
+    the words is not mistaken for the end of the note. The preroll's tail is still kept as the
+    pre-speech buffer, though: the detector fires after the wake word has ended, so speech that
+    follows at once can already be under way inside the preroll, and its first syllable must
+    not be skipped away with the wake word itself.
+
+    Speech is a frame's RMS at NOTE_SPEECH_RMS, the line upstream's call draws for this same
+    audio. A peak line (this fork's first try) asks one frame for a spike a real voice at a
+    conversational distance rarely makes, so a whole sentence could pass unheard.
     """
     kept = bytearray()
     recent: collections.deque = collections.deque(maxlen=NOTE_PREROLL_FRAMES)
@@ -445,12 +454,13 @@ async def _record(wake_input) -> bytes | None:
         if skip > 0:
             take = min(skip, len(frame))
             skip -= take
-            frame = frame[take:]
-            if not frame:
+            if take == len(frame):
+                recent.append(frame)   # pre-speech buffer only: never speech, never counted
                 continue
+            frame = frame[take:]
         seconds = len(frame) / (2 * NOTE_SAMPLE_RATE)
         heard_s += seconds
-        loud = _peak(frame) >= NOTE_SPEECH_PEAK
+        loud = _rms(frame) >= NOTE_SPEECH_RMS
         if not speech:
             recent.append(frame)
             if loud:
@@ -458,7 +468,7 @@ async def _record(wake_input) -> bytes | None:
                 for old in recent:
                     kept.extend(old)
                 recent.clear()
-            elif heard_s >= WAKE_SPEECH_TIMEOUT_S:
+            elif heard_s >= NOTE_SPEECH_TIMEOUT_S:
                 return None
             continue
         kept.extend(frame)
@@ -468,15 +478,15 @@ async def _record(wake_input) -> bytes | None:
     return bytes(kept) if speech else None
 
 
-def _peak(frame: bytes) -> int:
-    """The loudest sample in a PCM16LE frame, as a positive number."""
+def _rms(frame: bytes) -> float:
+    """The frame's root-mean-square level, as upstream's pcm_rms reckons it for the same audio."""
     samples = array.array("h")
     samples.frombytes(frame[: len(frame) // 2 * 2])
     if sys.byteorder == "big":
         samples.byteswap()
     if not samples:
-        return 0
-    return max(max(samples), -min(samples))
+        return 0.0
+    return math.sqrt(sum(sample * sample for sample in samples) / len(samples))
 
 
 def _wav(pcm: bytes) -> bytes:
