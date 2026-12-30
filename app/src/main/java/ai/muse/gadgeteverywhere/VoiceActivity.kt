@@ -4,11 +4,14 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.view.Surface
+import android.view.View
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.TextView
@@ -27,6 +30,8 @@ class VoiceActivity : Activity(), RecognitionListener {
     private var waiting = false
     /** After that, or at once without a call: Hey Muse is letting go of the microphone. */
     private var starting = false
+    /** The words a photo could not be taken for; pressing Send again with them sends them on their own. */
+    private var photoFailedText: String? = null
     private val callChanged: () -> Unit = { if (!callEnding()) { awaitCallEnd(false); startListening() } }
 
     override fun onCreate(state: Bundle?) {
@@ -54,23 +59,16 @@ class VoiceActivity : Activity(), RecognitionListener {
         val listen = Ui.primaryButton(this, getString(R.string.voice_listen)).apply { setOnClickListener { startListening() } }
         content.addView(listen)
         content.addView(Ui.secondaryButton(this, getString(R.string.voice_stop)).apply { setOnClickListener { if (waiting || starting) giveUpStart() else recognizer?.stopListening() } })
-        content.addView(Ui.primaryButton(this, getString(R.string.voice_send)).apply {
-            setOnClickListener {
-                val text = transcript.text.toString().trim()
-                if (text.isNotEmpty()) {
-                    giveUpStart()
-                    isEnabled = false
-                    status.setText(R.string.chat_answering)
-                    DeviceBridge.current?.emit("voice.text", JSONObject().put("text", forScenes(text)))
-                    ChatClient.send(this@VoiceActivity, text, null, null) { result ->
-                        isEnabled = true
-                        if (isDestroyed) return@send
-                        status.text = if (result.optBoolean("ok")) ChatClient.replyText(result).ifBlank { getString(R.string.chat_no_reply) }
-                                      else getString(R.string.chat_failed, ErrorText.safe(this@VoiceActivity, result.optString("error", getString(R.string.err_no_detail))))
-                    }
-                }
-            }
-        })
+        val sendButton = Ui.primaryButton(this, getString(R.string.voice_send))
+        sendButton.setOnClickListener {
+            val text = transcript.text.toString().trim()
+            if (text.isEmpty()) return@setOnClickListener
+            giveUpStart()
+            // Words that ask Muse to look take a photo with them, unless one already failed for these same words.
+            if (VisualAsk.wantsPhoto(text) && photoFailedText != text) sendWithPhoto(text, sendButton)
+            else sendText(text, null, null, sendButton)
+        }
+        content.addView(sendButton)
         content.addView(Ui.secondaryButton(this, getString(R.string.voice_local_action)).apply {
             setOnClickListener {
                 giveUpStart()
@@ -85,6 +83,57 @@ class VoiceActivity : Activity(), RecognitionListener {
         setContentView(scroll)
         listen.requestFocus()   // with a remote; the text field above it is for corrections
     }
+
+    /** Sends [text] and shows the answer, as the Send button always has; [image] goes along when there is one. */
+    private fun sendText(text: String, image: ByteArray?, mime: String?, button: View) {
+        button.isEnabled = false
+        status.setText(R.string.chat_answering)
+        DeviceBridge.current?.emit("voice.text", JSONObject().put("text", forScenes(text)))
+        ChatClient.send(this, text, image, mime) { result ->
+            button.isEnabled = true
+            if (isDestroyed) return@send
+            status.text = if (result.optBoolean("ok")) ChatClient.replyText(result).ifBlank { getString(R.string.chat_no_reply) }
+                          else getString(R.string.chat_failed, ErrorText.safe(this, result.optString("error", getString(R.string.err_no_detail))))
+        }
+    }
+
+    /**
+     * The words ask Muse to look (see [VisualAsk]): a photo is taken first and
+     * sent with them, with the lens the standby screen last chose. A photo that
+     * cannot be taken is said on the status line and the words stay unsent;
+     * pressing Send again then sends them on their own.
+     */
+    private fun sendWithPhoto(text: String, button: View) {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), 2)
+            status.setText(R.string.voice_photo_permission)
+            return
+        }
+        button.isEnabled = false
+        status.setText(R.string.voice_photo_taking)
+        StandbyCamera.capture(this, StandbyCamera.frontSelected(this),
+            windowManager.defaultDisplay?.rotation ?: Surface.ROTATION_0) { file, _ ->
+            if (isDestroyed) return@capture
+            if (file == null) {
+                button.isEnabled = true
+                photoFailedText = text
+                status.setText(R.string.voice_photo_failed)
+                return@capture
+            }
+            Thread {
+                val prepared = try { ImagePrep.forMuse(this, Uri.fromFile(file)) } catch (_: Exception) { null }
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    if (prepared == null) {
+                        button.isEnabled = true
+                        photoFailedText = text
+                        status.setText(R.string.voice_photo_failed)
+                    } else sendText(text, prepared.first, prepared.second, button)
+                }
+            }.start()
+        }
+    }
+
     private fun startListening() {
         if (listening || busyWithCall()) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -140,6 +189,10 @@ class VoiceActivity : Activity(), RecognitionListener {
     }
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
+        if (code == 2) {   // the camera, asked for by a "show Muse" send: it goes ahead on the next press
+            status.setText(if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) R.string.voice_photo_hint else R.string.voice_photo_permission)
+            return
+        }
         if (code == 1 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startListening()
         else status.setText(R.string.voice_permission)
     }
@@ -147,8 +200,11 @@ class VoiceActivity : Activity(), RecognitionListener {
     private fun ended() { listening = false; WakeWord.resume(WakeWord.SPEECH_SCREEN) }
     override fun onResults(results: Bundle) {
         ended()
-        transcript.setText(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
-        status.setText(R.string.voice_review)
+        val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+        transcript.setText(text)
+        photoFailedText = null
+        // Said before anything is sent: words that ask Muse to look will carry a photo.
+        status.setText(if (VisualAsk.wantsPhoto(text)) R.string.voice_photo_hint else R.string.voice_review)
     }
     override fun onPartialResults(results: Bundle) { transcript.setText(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()) }
     override fun onError(error: Int) { ended(); status.text = getString(R.string.voice_error, error) }

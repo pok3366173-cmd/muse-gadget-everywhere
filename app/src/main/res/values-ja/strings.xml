@@ -151,6 +151,10 @@
     <string name="voice_call_ending">通話を終了しています…</string>
     <string name="voice_permission">マイクの権限が許可されませんでした。</string>
     <string name="voice_review">文字起こしを確認してから、操作を選んでください。</string>
+    <string name="voice_photo_hint">「見て」という内容です。送信時にカメラの写真を添付します。</string>
+    <string name="voice_photo_taking">写真を撮っています。言葉と一緒に送ります…</string>
+    <string name="voice_photo_failed">写真が撮れませんでした。もう一度送信すると、言葉だけを送ります。</string>
+    <string name="voice_photo_permission">カメラを許可してから、もう一度送信してください。</string>
     <string name="voice_error">音声認識がエラー %1$d で終了しました。もう一度お試しください。</string>
 
     <!-- CameraActivity -->

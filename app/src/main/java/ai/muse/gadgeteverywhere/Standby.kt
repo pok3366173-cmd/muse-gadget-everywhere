@@ -1,10 +1,14 @@
 package ai.muse.gadgeteverywhere
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -61,8 +65,10 @@ object LastCard {
  * where the app tells it: recording a wake note (or listening in a call) shows the listening clip,
  * thinking in a call the typing one, and her speaking — in a call, or a reply on its way out — the
  * happy one, and then she settles back on idle. In the standby screen (not the screen saver) a
- * tap on her answers with the happy clip and a speech bubble for a few seconds. Everything wanders a
- * little every minute, so that nothing burns into the display.
+ * tap on her answers with the happy clip and a speech bubble for a few seconds, and two small
+ * buttons in the top-right corner let him send Muse a photo from here: one takes it with the
+ * lens the other one names. Everything wanders a little every minute, so that nothing burns
+ * into the display.
  */
 class StandbyView(context: Context) : FrameLayout(context) {
     /** Set by [StandbyActivity]: a tap there is a touch she answers. In the screen saver a touch wakes the system instead, so it stays off. */
@@ -94,6 +100,42 @@ class StandbyView(context: Context) : FrameLayout(context) {
         contentDescription = null
     }
 
+    /**
+     * Two small dark buttons in the top-right corner: take a photo for Muse, and
+     * choose the lens it uses. They are hers to tap like the rest of her, so they
+     * live only where a tap is a touch she answers ([interactive]); in the screen
+     * saver they are not shown at all. A tap on a button never reaches [poke].
+     */
+    private val cameraCluster = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+    private val cameraButton = TextView(context).apply {
+        text = "📷"
+        textSize = 22f
+        gravity = android.view.Gravity.CENTER
+        contentDescription = "拍照給 Muse 看"
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(android.graphics.Color.argb(150, 26, 26, 26))
+        }
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onCameraTap() }
+    }
+    private val facingButton = TextView(context).apply {
+        textSize = 12f
+        setTextColor(android.graphics.Color.rgb(200, 200, 200))
+        gravity = android.view.Gravity.CENTER
+        contentDescription = "切換前後鏡頭"
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = context.dp(14).toFloat()
+            setColor(android.graphics.Color.argb(150, 26, 26, 26))
+        }
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onFacingTap() }
+    }
+    private var cameraBusy = false
+
     private val topColumn = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val clock = TextClock(context).apply { tag = "standby_clock"; setTextColor(context.getColor(R.color.ink)); includeFontPadding = false }
     private val date = TextClock(context).apply {
@@ -115,6 +157,7 @@ class StandbyView(context: Context) : FrameLayout(context) {
     private val clockPaint = android.text.TextPaint()
     private val tick = object : Runnable { override fun run() { refresh(); postDelayed(this, 5000) } }
     private val pokeEnd = Runnable { bubble.visibility = View.GONE; evaluate() }
+    private val statusEnd = Runnable { bubble.visibility = View.GONE }
 
     private val surfaceListener = object : TextureView.SurfaceTextureListener {
         override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
@@ -137,9 +180,14 @@ class StandbyView(context: Context) : FrameLayout(context) {
         for (view in listOf(alarm, microphone, title, body, connection)) bottomColumn.addView(view)
         title.setPadding(0, context.dp(20), 0, 0)
         video.surfaceTextureListener = surfaceListener
+        cameraCluster.addView(cameraButton, LinearLayout.LayoutParams(context.dp(48), context.dp(48)))
+        cameraCluster.addView(facingButton, LinearLayout.LayoutParams(context.dp(48), context.dp(32)).apply { topMargin = context.dp(8) })
+        facingButton.text = if (StandbyCamera.frontSelected(context)) "前鏡" else "後鏡"
+        cameraCluster.visibility = View.GONE   // until onAttachedToWindow knows a tap here is answered
         addView(video, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(topColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(bottomColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(cameraCluster, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(bubble, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
     }
 
@@ -218,8 +266,64 @@ class StandbyView(context: Context) : FrameLayout(context) {
         bubble.text = PHRASES[pokeCount % PHRASES.size]; pokeCount++
         positionBubble()
         bubble.visibility = View.VISIBLE
-        removeCallbacks(pokeEnd); postDelayed(pokeEnd, POKE_MS)
+        removeCallbacks(pokeEnd); removeCallbacks(statusEnd); postDelayed(pokeEnd, POKE_MS)
         evaluate()
+    }
+
+    /** The bubble as a status line for the camera below: same face, fixed words, its own timer. */
+    private fun showStatus(text: String, ms: Long) {
+        bubble.text = text
+        positionBubble()
+        bubble.visibility = View.VISIBLE
+        removeCallbacks(pokeEnd); removeCallbacks(statusEnd)
+        postDelayed(statusEnd, ms)
+    }
+
+    /** The lens button: the other lens from the one the camera button used last, and the button says which it is now. */
+    private fun onFacingTap() {
+        if (!interactive) return
+        val front = !StandbyCamera.frontSelected(context)
+        StandbyCamera.setFrontSelected(context, front)
+        facingButton.text = if (front) "前鏡" else "後鏡"
+        showStatus(if (front) "換成前鏡頭" else "換成後鏡頭", 2_000)
+    }
+
+    /**
+     * The camera button: one photo with the chosen lens, sent to Muse with a
+     * fixed line asking her to say what she sees. Her answer comes back through
+     * the chat as it always does; the bubble only reports the errand itself.
+     * Without the camera permission there is nothing to grant it from here, so
+     * the visible camera screen opens instead: it asks, and takes its photo there.
+     */
+    private fun onCameraTap() {
+        if (!interactive || cameraBusy) return
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            showStatus("先去相機畫面授權", 3_000)
+            try { context.startActivity(Intent(context, CameraActivity::class.java)) } catch (_: Exception) { }
+            return
+        }
+        cameraBusy = true
+        showStatus("拍照中…", 5_000)
+        StandbyCamera.capture(context, StandbyCamera.frontSelected(context), display?.rotation ?: Surface.ROTATION_0) { file, _ ->
+            if (file == null) {
+                cameraBusy = false
+                showStatus("拍照失敗", 3_000)
+                return@capture
+            }
+            showStatus("傳給 Muse 看…", 8_000)
+            Thread {
+                val prepared = try { ImagePrep.forMuse(context, Uri.fromFile(file)) } catch (_: Exception) { null }
+                post {
+                    if (prepared == null) {
+                        cameraBusy = false
+                        showStatus("照片處理失敗", 3_000)
+                    } else ChatClient.send(context, PHOTO_ASK, prepared.first, prepared.second) { result ->
+                        cameraBusy = false
+                        showStatus(if (result.optBoolean("ok")) "傳好了，等 Muse 回覆" else "傳送失敗", 4_000)
+                    }
+                }
+            }.start()
+        }
     }
 
     private fun positionBubble() {
@@ -258,6 +362,7 @@ class StandbyView(context: Context) : FrameLayout(context) {
         }
         videoSide = minOf(w - 2 * edge, h - topColumn.measuredHeight - bottomColumn.measuredHeight - 3 * edge).coerceAtLeast(0)
         video.measure(MeasureSpec.makeMeasureSpec(videoSide, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(videoSide, MeasureSpec.EXACTLY))
+        cameraCluster.measure(MeasureSpec.makeMeasureSpec(w - 2 * edge, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
         setMeasuredDimension(w, h)
     }
 
@@ -271,18 +376,20 @@ class StandbyView(context: Context) : FrameLayout(context) {
         videoTop = midTop + maxOf(0, (midBottom - midTop - videoSide) / 2)
         video.layout(videoLeft, videoTop, videoLeft + videoSide, videoTop + videoSide)
         bottomColumn.layout(0, height - edge - bottomColumn.measuredHeight, bottomColumn.measuredWidth, height - edge)
+        cameraCluster.layout(width - edge - cameraCluster.measuredWidth, edge, width - edge, edge + cameraCluster.measuredHeight)
         if (bubble.visibility == View.VISIBLE) positionBubble()
         place()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        cameraCluster.visibility = if (interactive) View.VISIBLE else View.GONE
         WakeWord.observe(observer); CallSession.observe(observer)
         tick.run()
     }
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(tick); removeCallbacks(pokeEnd)
+        removeCallbacks(tick); removeCallbacks(pokeEnd); removeCallbacks(statusEnd)
         releasePlayer()
         WakeWord.unobserve(observer); CallSession.unobserve(observer)
         super.onDetachedFromWindow()
@@ -322,6 +429,9 @@ class StandbyView(context: Context) : FrameLayout(context) {
         bubble.translationX = vx.toFloat(); bubble.translationY = vy.toFloat()
         bottomColumn.translationX = (edge + wander(minute, 7, width - bottomColumn.width - 2 * edge)).toFloat()
         bottomColumn.translationY = -wander(minute, 11, context.dp(6)).toFloat()
+        // The buttons wander too, a smaller step: they are tapped, but they must not burn in either.
+        cameraCluster.translationX = (-wander(minute, 9, context.dp(8)) + context.dp(4)).toFloat()
+        cameraCluster.translationY = wander(minute, 11, context.dp(6)).toFloat()
     }
 
     companion object {
@@ -335,6 +445,8 @@ class StandbyView(context: Context) : FrameLayout(context) {
         private const val BUBBLE = 3
         private val CLIPS = listOf("avatar/idle.mp4", "avatar/typing.mp4", "avatar/happy.mp4", "avatar/bubble.mp4")
         private val PHRASES = listOf("我在聽喔！", "隨時為你效勞～", "今天過得好嗎？", "需要我幫忙嗎？")
+        /** What every standby photo says for itself; Muse's answer comes back through the chat. */
+        private const val PHOTO_ASK = "這是小帆用小小機拍給妳看的，請描述妳看到了什麼"
 
         /** Where it is at [minute] within [room]: to the far end in [steps] minutes, and back. */
         internal fun wander(minute: Long, steps: Int, room: Int): Int {

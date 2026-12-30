@@ -210,6 +210,10 @@
     <string name="voice_call_ending">The call is ending…</string>
     <string name="voice_permission">Microphone access was not granted.</string>
     <string name="voice_review">Review the transcript, then choose an action.</string>
+    <string name="voice_photo_hint">Your words ask Muse to look — sending will attach a camera photo.</string>
+    <string name="voice_photo_taking">Taking a photo to send with your words…</string>
+    <string name="voice_photo_failed">The photo could not be taken. Press Send again to send the words on their own.</string>
+    <string name="voice_photo_permission">Allow camera access, then press Send again.</string>
     <!-- %1$d: the error number of the speech engine. -->
     <string name="voice_error">Speech recognition ended with error %1$d. You can try again.</string>
     <!-- CameraActivity: photos, text and barcodes. The title is also the button that opens it. -->

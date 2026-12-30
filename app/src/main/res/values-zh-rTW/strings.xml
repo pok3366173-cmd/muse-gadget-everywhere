@@ -151,6 +151,10 @@
     <string name="voice_call_ending">正在結束通話…</string>
     <string name="voice_permission">沒有取得麥克風權限。</string>
     <string name="voice_review">請確認轉錄文字，然後選擇要執行的動作。</string>
+    <string name="voice_photo_hint">你的話有請 Muse 看——送出時會附上相機照片。</string>
+    <string name="voice_photo_taking">正在拍照，會跟你的話一起送出…</string>
+    <string name="voice_photo_failed">照片沒拍成。再按一次送出，就只送文字。</string>
+    <string name="voice_photo_permission">請允許相機權限，再按一次送出。</string>
     <string name="voice_error">語音辨識因錯誤 %1$d 而結束。你可以再試一次。</string>
 
     <!-- CameraActivity -->
