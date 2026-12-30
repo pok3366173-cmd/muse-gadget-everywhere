@@ -66,9 +66,9 @@ object LastCard {
  * thinking in a call the typing one, and her speaking — in a call, or a reply on its way out — the
  * happy one, and then she settles back on idle. In the standby screen (not the screen saver) a
  * tap on her answers with the happy clip and a speech bubble for a few seconds, and two small
- * buttons in the top-right corner let him send Muse a photo from here: one takes it with the
- * lens the other one names. Everything wanders a little every minute, so that nothing burns
- * into the display.
+ * buttons in the top-right corner let him send Muse a photo from here: one opens a live
+ * preview of the lens the other one names, so the photo can be framed before it is taken.
+ * Everything wanders a little every minute, so that nothing burns into the display.
  */
 class StandbyView(context: Context) : FrameLayout(context) {
     /** Set by [StandbyActivity]: a tap there is a touch she answers. In the screen saver a touch wakes the system instead, so it stays off. */
@@ -136,6 +136,47 @@ class StandbyView(context: Context) : FrameLayout(context) {
     }
     private var cameraBusy = false
 
+    /**
+     * The framing step the camera button opens: a live preview of the chosen
+     * lens on black, with a shutter, the lens switch and a way back out. It
+     * covers the standby while it is up, swallows the taps that would answer
+     * as a poke, and closes itself after a while untouched, so the preview's
+     * bright picture never sits on the display. Read by [StandbyActivity]:
+     * while this is open a long press is swallowed too, instead of ending the
+     * standby mid-framing.
+     */
+    internal var previewOpen = false
+        private set
+    private var preview: StandbyCamera.Preview? = null
+    private val previewView = TextureView(context).apply { isOpaque = true; contentDescription = null }
+    private val previewBar = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = android.view.Gravity.CENTER
+        setBackgroundColor(android.graphics.Color.BLACK)
+    }
+    private fun previewButton(text: String, size: Float, description: String, action: () -> Unit) = TextView(context).apply {
+        this.text = text
+        textSize = size
+        gravity = android.view.Gravity.CENTER
+        contentDescription = description
+        setTextColor(android.graphics.Color.rgb(230, 230, 230))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(android.graphics.Color.argb(170, 38, 38, 38))
+        }
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { action() }
+    }
+    private val previewCancel = previewButton("✕", 20f, "取消拍照") { closePreview() }
+    private val previewShutter = previewButton("📷", 30f, "拍照") { onShutterTap() }
+    private val previewFacing = previewButton("", 13f, "切換前後鏡頭") { onPreviewFacingTap() }
+    private val previewBox = FrameLayout(context).apply {
+        setBackgroundColor(android.graphics.Color.BLACK)
+        visibility = View.GONE
+    }
+    private val previewTimeout = Runnable { closePreview() }
+
     private val topColumn = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val clock = TextClock(context).apply { tag = "standby_clock"; setTextColor(context.getColor(R.color.ink)); includeFontPadding = false }
     private val date = TextClock(context).apply {
@@ -184,10 +225,17 @@ class StandbyView(context: Context) : FrameLayout(context) {
         cameraCluster.addView(facingButton, LinearLayout.LayoutParams(context.dp(48), context.dp(32)).apply { topMargin = context.dp(8) })
         facingButton.text = if (StandbyCamera.frontSelected(context)) "前鏡" else "後鏡"
         cameraCluster.visibility = View.GONE   // until onAttachedToWindow knows a tap here is answered
+        previewBar.addView(previewCancel, LinearLayout.LayoutParams(context.dp(52), context.dp(52)))
+        previewBar.addView(previewShutter, LinearLayout.LayoutParams(context.dp(72), context.dp(72)).apply { leftMargin = context.dp(28); rightMargin = context.dp(28) })
+        previewBar.addView(previewFacing, LinearLayout.LayoutParams(context.dp(52), context.dp(52)))
+        previewFacing.text = facingButton.text
+        previewBox.addView(previewView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        previewBox.addView(previewBar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, context.dp(96), android.view.Gravity.BOTTOM))
         addView(video, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(topColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(bottomColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(cameraCluster, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(previewBox, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(bubble, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
     }
 
@@ -285,45 +333,110 @@ class StandbyView(context: Context) : FrameLayout(context) {
         val front = !StandbyCamera.frontSelected(context)
         StandbyCamera.setFrontSelected(context, front)
         facingButton.text = if (front) "前鏡" else "後鏡"
+        previewFacing.text = facingButton.text
         showStatus(if (front) "換成前鏡頭" else "換成後鏡頭", 2_000)
     }
 
     /**
-     * The camera button: one photo with the chosen lens, sent to Muse with a
-     * fixed line asking her to say what she sees. Her answer comes back through
-     * the chat as it always does; the bubble only reports the errand itself.
-     * Without the camera permission there is nothing to grant it from here, so
-     * the visible camera screen opens instead: it asks, and takes its photo there.
+     * The camera button: it opens the preview below, so the photo can be
+     * framed before it is taken — a blind photo was the complaint. Without the
+     * camera permission there is nothing to grant it from here, so the visible
+     * camera screen opens instead: it asks, and takes its photo there.
      */
     private fun onCameraTap() {
-        if (!interactive || cameraBusy) return
+        if (!interactive || cameraBusy || previewOpen) return
         if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             showStatus("先去相機畫面授權", 3_000)
             try { context.startActivity(Intent(context, CameraActivity::class.java)) } catch (_: Exception) { }
             return
         }
+        openPreview()
+    }
+
+    /** The preview over the standby: the chosen lens live, the clock left alone above it, a fresh idle timer. */
+    private fun openPreview() {
+        previewOpen = true
+        cameraCluster.visibility = View.GONE
+        bubble.visibility = View.GONE
+        removeCallbacks(pokeEnd); removeCallbacks(statusEnd)
+        previewBox.visibility = View.VISIBLE
+        startPreview()
+        restartPreviewTimeout()
+    }
+
+    private fun startPreview() {
+        preview?.close()
+        val showing = StandbyCamera.Preview(context)
+        preview = showing
+        showing.show(previewView, StandbyCamera.frontSelected(context), display?.rotation ?: Surface.ROTATION_0) {
+            if (preview === showing && previewOpen) {
+                closePreview()
+                showStatus("相機開啟失敗", 3_000)
+            }
+        }
+    }
+
+    /** The lens switch inside the preview: the same shared choice, and the live picture changes over. */
+    private fun onPreviewFacingTap() {
+        if (!previewOpen) return
+        onFacingTap()
+        startPreview()
+        restartPreviewTimeout()
+    }
+
+    /** The shutter: take the framed photo, leave the preview, and send it on its way. */
+    private fun onShutterTap() {
+        val showing = preview ?: return
+        if (!previewOpen || cameraBusy) return
         cameraBusy = true
-        showStatus("拍照中…", 5_000)
-        StandbyCamera.capture(context, StandbyCamera.frontSelected(context), display?.rotation ?: Surface.ROTATION_0) { file, _ ->
+        previewShutter.isEnabled = false
+        removeCallbacks(previewTimeout)
+        showing.capture { file, _ ->
+            previewShutter.isEnabled = true
+            if (!previewOpen) { cameraBusy = false; return@capture }   // cancelled or timed out meanwhile
+            closePreview()
             if (file == null) {
                 cameraBusy = false
                 showStatus("拍照失敗", 3_000)
-                return@capture
-            }
-            showStatus("傳給 Muse 看…", 8_000)
-            Thread {
-                val prepared = try { ImagePrep.forMuse(context, Uri.fromFile(file)) } catch (_: Exception) { null }
-                post {
-                    if (prepared == null) {
-                        cameraBusy = false
-                        showStatus("照片處理失敗", 3_000)
-                    } else ChatClient.send(context, PHOTO_ASK, prepared.first, prepared.second) { result ->
-                        cameraBusy = false
-                        showStatus(if (result.optBoolean("ok")) "傳好了，等 Muse 回覆" else "傳送失敗", 4_000)
-                    }
-                }
-            }.start()
+            } else sendPhoto(file)
         }
+    }
+
+    /** Back to the standby, camera released, nothing taken and nothing sent. */
+    private fun closePreview() {
+        if (!previewOpen) return
+        previewOpen = false
+        removeCallbacks(previewTimeout)
+        preview?.close()
+        preview = null
+        previewBox.visibility = View.GONE
+        if (interactive) cameraCluster.visibility = View.VISIBLE
+    }
+
+    private fun restartPreviewTimeout() {
+        removeCallbacks(previewTimeout)
+        postDelayed(previewTimeout, PREVIEW_TIMEOUT_MS)
+    }
+
+    /**
+     * A taken photo, sent to Muse with a fixed line asking her to say what
+     * she sees. Her answer comes back through the chat as it always does; the
+     * bubble only reports the errand itself.
+     */
+    private fun sendPhoto(file: File) {
+        showStatus("傳給 Muse 看…", 8_000)
+        Thread {
+            val prepared = try { ImagePrep.forMuse(context, Uri.fromFile(file)) } catch (_: Exception) { null }
+            post {
+                if (prepared == null) {
+                    cameraBusy = false
+                    showStatus("照片處理失敗", 3_000)
+                } else ChatClient.send(context, PHOTO_ASK, prepared.first, prepared.second) { result ->
+                    cameraBusy = false
+                    showStatus(if (result.optBoolean("ok")) "傳好了，等 Muse 回覆" else "傳送失敗", 4_000)
+                }
+            }
+        }.start()
     }
 
     private fun positionBubble() {
@@ -339,6 +452,7 @@ class StandbyView(context: Context) : FrameLayout(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!interactive) return false
+        if (previewOpen) return true   // framing is not a poke: the preview's own buttons take the taps meant for them
         if (event.actionMasked == MotionEvent.ACTION_UP && event.eventTime - event.downTime < LONG_PRESS_MS) poke()
         return true
     }
@@ -363,6 +477,7 @@ class StandbyView(context: Context) : FrameLayout(context) {
         videoSide = minOf(w - 2 * edge, h - topColumn.measuredHeight - bottomColumn.measuredHeight - 3 * edge).coerceAtLeast(0)
         video.measure(MeasureSpec.makeMeasureSpec(videoSide, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(videoSide, MeasureSpec.EXACTLY))
         cameraCluster.measure(MeasureSpec.makeMeasureSpec(w - 2 * edge, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        previewBox.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
         setMeasuredDimension(w, h)
     }
 
@@ -377,6 +492,7 @@ class StandbyView(context: Context) : FrameLayout(context) {
         video.layout(videoLeft, videoTop, videoLeft + videoSide, videoTop + videoSide)
         bottomColumn.layout(0, height - edge - bottomColumn.measuredHeight, bottomColumn.measuredWidth, height - edge)
         cameraCluster.layout(width - edge - cameraCluster.measuredWidth, edge, width - edge, edge + cameraCluster.measuredHeight)
+        previewBox.layout(0, 0, width, height)   // no wandering: a framing picture must hold still
         if (bubble.visibility == View.VISIBLE) positionBubble()
         place()
     }
@@ -389,7 +505,8 @@ class StandbyView(context: Context) : FrameLayout(context) {
     }
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(tick); removeCallbacks(pokeEnd); removeCallbacks(statusEnd)
+        removeCallbacks(tick); removeCallbacks(pokeEnd); removeCallbacks(statusEnd); removeCallbacks(previewTimeout)
+        preview?.close(); preview = null
         releasePlayer()
         WakeWord.unobserve(observer); CallSession.unobserve(observer)
         super.onDetachedFromWindow()
@@ -437,6 +554,8 @@ class StandbyView(context: Context) : FrameLayout(context) {
     companion object {
         private const val EDGE_DP = 24
         private const val POKE_MS = 3_000L
+        /** The preview closes itself after this long untouched: a bright camera picture must not sit on the display. */
+        private const val PREVIEW_TIMEOUT_MS = 30_000L
         internal const val LONG_PRESS_MS = 700L
 
         private const val IDLE = 0
@@ -488,11 +607,14 @@ class StandbyActivity : Activity() {
         return true
     }
 
-    /** A tap goes to her (see [StandbyView]); only a long press ends the standby this way. */
+    /** A tap goes to her (see [StandbyView]); only a long press ends the standby this way — except while the camera preview is open, when a long press is swallowed so framing cannot end the standby by accident. */
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> downAt = event.eventTime
-            MotionEvent.ACTION_UP -> if (event.eventTime - downAt >= StandbyView.LONG_PRESS_MS) { finish(); return true }
+            MotionEvent.ACTION_UP -> if (event.eventTime - downAt >= StandbyView.LONG_PRESS_MS) {
+                if (standby?.previewOpen == true) return true
+                finish(); return true
+            }
         }
         return super.dispatchTouchEvent(event)
     }
